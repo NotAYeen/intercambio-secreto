@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+@theme {
+  --color-cream: #F8F7F4;
+  --color-ink: #141413;
+  --color-forest: #1B4332;
+  --color-forest-hover: #143325;
+  --color-crimson: #8B1E24;
+  --color-crimson-hover: #70171C;
+}
+
+@layer base {
+  body {
+    background-color: #F8F7F4;
+    color: #141413;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    background-color: rgba(20, 20, 19, 0.55);
+    backdrop-filter: blur(2px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+}
+
+@keyframes envelope-unfold {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-unfold {
+  animation: envelope-unfold 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-unfold {
+    animation: none;
+  }
+}
