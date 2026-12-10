@@ -4,13 +4,8 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const PBKDF2_ITERATIONS = 100_000;
-const ADMIN_SALT = encoder.encode('nav-secret-santa-admin-v1');
+const ADMIN_SALT = encoder.encode('nav-secret-santa-admin-v2');
 
-/**
- * Encodes a Uint8Array to a URL-safe Base64URL string (no padding).
- * @param {Uint8Array} bytes
- * @returns {string}
- */
 export function toBase64Url(bytes) {
   let binary = '';
   const chunkSize = 0x8000;
@@ -20,11 +15,6 @@ export function toBase64Url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-/**
- * Decodes a Base64URL string back to Uint8Array.
- * @param {string} str
- * @returns {Uint8Array}
- */
 export function fromBase64Url(str) {
   const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
   const binary = atob(padded);
@@ -35,24 +25,18 @@ export function fromBase64Url(str) {
   return bytes;
 }
 
-/**
- * Computes SHA-256 hex digest and returns the first 12 characters.
- * @param {string} text
- * @returns {Promise<string>}
- */
-export async function shortSha256(text) {
+export async function sha256Hex(text) {
   const hashBuffer = await crypto.subtle.digest('SHA-256', encoder.encode(text));
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function shortSha256(text) {
+  const hex = await sha256Hex(text);
   return hex.slice(0, 12);
 }
 
-/**
- * Derives a 256-bit AES-GCM CryptoKey using PBKDF2-SHA256.
- * @param {string} secret
- * @param {Uint8Array} salt
- * @returns {Promise<CryptoKey>}
- */
 async function deriveAesKey(secret, salt) {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
@@ -76,12 +60,6 @@ async function deriveAesKey(secret, salt) {
   );
 }
 
-/**
- * Encrypts a JSON-serializable object with AES-256-GCM.
- * @param {unknown} payload
- * @param {CryptoKey} key
- * @returns {Promise<{ iv: string, d: string }>}
- */
 async function encryptJson(payload, key) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = encoder.encode(JSON.stringify(payload));
@@ -92,12 +70,6 @@ async function encryptJson(payload, key) {
   };
 }
 
-/**
- * Decrypts an AES-256-GCM encrypted block back into a parsed JSON object.
- * @param {{ iv: string, d: string }} block
- * @param {CryptoKey} key
- * @returns {Promise<any>}
- */
 async function decryptJson(block, key) {
   const iv = fromBase64Url(block.iv);
   const ciphertext = fromBase64Url(block.d);
@@ -105,60 +77,6 @@ async function decryptJson(block, key) {
   return JSON.parse(decoder.decode(plaintext));
 }
 
-/**
- * Compresses a string using native CompressionStream('deflate-raw') if available.
- * @param {string} text
- * @returns {Promise<string>}
- */
-async function compressToBase64Url(text) {
-  const rawBytes = encoder.encode(text);
-  if (typeof CompressionStream === 'undefined') {
-    return 'u.' + toBase64Url(rawBytes);
-  }
-  const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-  const compressedBuffer = await new Response(stream).arrayBuffer();
-  return 'z.' + toBase64Url(new Uint8Array(compressedBuffer));
-}
-
-/**
- * Decompresses a Base64URL hash payload back to the original string.
- * @param {string} encoded
- * @returns {Promise<string>}
- */
-async function decompressFromBase64Url(encoded) {
-  const clean = encoded.startsWith('#') ? encoded.slice(1) : encoded;
-  if (clean.startsWith('u.')) {
-    return decoder.decode(fromBase64Url(clean.slice(2)));
-  }
-  if (clean.startsWith('z.')) {
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('Tu navegador no soporta DecompressionStream para abrir este enlace.');
-    }
-    const compressedBytes = fromBase64Url(clean.slice(2));
-    const stream = new Blob([compressedBytes])
-      .stream()
-      .pipeThrough(new DecompressionStream('deflate-raw'));
-    const decompressedBuffer = await new Response(stream).arrayBuffer();
-    return decoder.decode(decompressedBuffer);
-  }
-  // Fallback for raw base64url JSON without prefix
-  return decoder.decode(fromBase64Url(clean));
-}
-
-/**
- * Generates a cryptographically random 4-digit PIN string (0000-9999).
- * @returns {string}
- */
-export function generatePin() {
-  const array = new Uint32Array(1);
-  crypto.getRandomValues(array);
-  return String(array[0] % 10000).padStart(4, '0');
-}
-
-/**
- * Generates a readable random Admin Master Key.
- * @returns {string}
- */
 export function generateAdminSecret() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.getRandomValues(new Uint8Array(12));
@@ -171,101 +89,81 @@ export function generateAdminSecret() {
 }
 
 /**
- * Builds and encrypts the full Secret Santa payload into a compact URL hash string.
- *
- * @param {object} params
- * @param {string} params.title - Event title
- * @param {string} params.budget - Suggested budget
- * @param {string} params.date - Event date
- * @param {string} params.adminSecret - Master key for Konami audit modal
- * @param {Array<{ giver: string, receiver: string, pin: string }>} params.assignments
- * @returns {Promise<string>} Encoded hash string (without leading '#')
+ * Generates an RSA-OAEP keypair so participants can encrypt their chosen PIN
+ * for the admin without knowing the admin's master secret.
  */
-export async function createEncryptedEventHash({
-  title,
-  budget,
-  date,
-  adminSecret,
-  assignments,
-}) {
-  if (!adminSecret || !adminSecret.trim()) {
-    throw new Error('La Clave Maestra de Administrador es obligatoria.');
-  }
-
-  // Encrypt each participant's individual block in parallel
-  const participantBlocks = await Promise.all(
-    assignments.map(async ({ giver, receiver, pin }) => {
-      const normName = normalizeName(giver);
-      const id = await shortSha256(normName);
-      const salt = encoder.encode(`nav-secret-santa-v1:${id}`);
-      const key = await deriveAesKey(`${normName}:${pin}`, salt);
-      const encrypted = await encryptJson(
-        {
-          receiver,
-          budget: budget || '',
-          date: date || '',
-        },
-        key
-      );
-      return {
-        n: giver,
-        id,
-        iv: encrypted.iv,
-        d: encrypted.d,
-      };
-    })
+export async function generateAdminKeyPair() {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['encrypt', 'decrypt']
   );
 
-  // Encrypt admin audit block
-  const adminKey = await deriveAesKey(`ADMIN:${adminSecret.trim()}`, ADMIN_SALT);
-  const adminBlock = await encryptJson(assignments, adminKey);
+  const publicKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+  const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
+  return { publicKeyJwk, privateKeyJwk };
+}
 
-  const payload = {
-    t: title.trim() || 'Intercambio Navideño',
-    p: participantBlocks,
-    a: adminBlock,
-  };
+export async function encryptWithAdminPublicKey(publicKeyJwk, text) {
+  const publicKey = await crypto.subtle.importKey(
+    'jwk',
+    publicKeyJwk,
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
+    false,
+    ['encrypt']
+  );
+  const encrypted = await crypto.subtle.encrypt(
+    { name: 'RSA-OAEP' },
+    publicKey,
+    encoder.encode(text)
+  );
+  return toBase64Url(new Uint8Array(encrypted));
+}
 
-  return compressToBase64Url(JSON.stringify(payload));
+export async function decryptWithAdminPrivateKey(privateKeyJwk, cipherB64) {
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    privateKeyJwk,
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
+    false,
+    ['decrypt']
+  );
+  const decrypted = await crypto.subtle.decrypt(
+    { name: 'RSA-OAEP' },
+    privateKey,
+    fromBase64Url(cipherB64)
+  );
+  return decoder.decode(decrypted);
 }
 
 /**
- * Decodes and validates the URL hash into the public event structure.
- * @param {string} hash
- * @returns {Promise<{ t: string, p: Array<{ n: string, id: string, iv: string, d: string }>, a: { iv: string, d: string } }>}
+ * Encrypts a participant's receiver using their self-chosen 4-digit PIN.
  */
-export async function parseEventHash(hash) {
-  if (!hash || hash === '#') {
-    throw new Error('No hay datos de sorteo en el enlace.');
-  }
-  const jsonText = await decompressFromBase64Url(hash);
-  const data = JSON.parse(jsonText);
-  if (!data || !Array.isArray(data.p) || !data.a || typeof data.t !== 'string') {
-    throw new Error('El enlace del sorteo está corrupto o incompleto.');
-  }
-  return data;
-}
-
-/**
- * Decrypts a single participant's assignment using their personal 4-digit PIN.
- * @param {{ n: string, id: string, iv: string, d: string }} participantBlock
- * @param {string} pin
- * @returns {Promise<{ receiver: string, budget: string, date: string }>}
- */
-export async function decryptParticipantResult(participantBlock, pin) {
-  const normName = normalizeName(participantBlock.n);
-  const salt = encoder.encode(`nav-secret-santa-v1:${participantBlock.id}`);
+export async function encryptReceiverForParticipant(participantName, participantId, pin, payload) {
+  const normName = normalizeName(participantName);
+  const salt = encoder.encode(`nav-secret-santa-v2:${participantId}`);
   const key = await deriveAesKey(`${normName}:${String(pin).trim()}`, salt);
-  return decryptJson({ iv: participantBlock.iv, d: participantBlock.d }, key);
+  return encryptJson(payload, key);
 }
 
-/**
- * Decrypts the admin audit block using the Master Key.
- * @param {{ iv: string, d: string }} adminBlock
- * @param {string} adminSecret
- * @returns {Promise<Array<{ giver: string, receiver: string, pin: string }>>}
- */
-export async function decryptAdminAudit(adminBlock, adminSecret) {
+export async function decryptReceiverForParticipant(participantName, participantId, pin, block) {
+  const normName = normalizeName(participantName);
+  const salt = encoder.encode(`nav-secret-santa-v2:${participantId}`);
+  const key = await deriveAesKey(`${normName}:${String(pin).trim()}`, salt);
+  return decryptJson(block, key);
+}
+
+export async function encryptAdminBundle(adminSecret, bundle) {
+  const key = await deriveAesKey(`ADMIN:${String(adminSecret).trim()}`, ADMIN_SALT);
+  return encryptJson(bundle, key);
+}
+
+export async function decryptAdminBundle(adminSecret, adminBlock) {
   const key = await deriveAesKey(`ADMIN:${String(adminSecret).trim()}`, ADMIN_SALT);
   return decryptJson(adminBlock, key);
 }

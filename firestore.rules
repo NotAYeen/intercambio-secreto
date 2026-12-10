@@ -1,0 +1,204 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures
+// for a Secret Santa app using client-side cryptography (no Firebase Auth):
+//
+// Collection: events
+// Document ID: {eventId} (unguessable random ID, 6-64 chars)
+// Fields (immutable once created):
+//   - title: string (required, 1..120 chars) - Event title
+//   - date: string (required, 1..64 chars) - Event date label
+//   - participants: list<string> (required, 3..100 items) - Participant display names
+//   - adminPublicKey: map (required, RSA-OAEP JWK with kty=='RSA', n, e; optional alg, ext, key_ops)
+//   - adminBlock: map (required, { iv: string(12..64), d: string(1..100000) }) - AES-GCM encrypted admin bundle
+//   - createdAt: timestamp (required, must equal request.time)
+//
+// Subcollection: events/{eventId}/participants
+// Document ID: {participantId} (short SHA-256 of normalized participant name)
+// Fields:
+//   - name: string (required, immutable, 1..80 chars) - Participant name
+//   - claimed: bool (required, false on create -> true on one-time update)
+//   - claimedAt: timestamp | null (null on create -> request.time on update)
+//   - pinHash: string | null (null on create -> 64-char hex SHA-256 on update)
+//   - encryptedReceiver: map | null (null on create -> { iv: string(12..64), d: string(1..2048) } on update)
+//   - encryptedPinForAdmin: string | null (null on create -> string(1..1024) on update)
+//   - receiverNamePlain: string | null (string(1..80) on create -> null on update)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Default-deny auth helpers (included for standard structure; app uses client-side crypto)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed fields
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate immutable fields did not change on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a non-empty string within length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate AES-GCM encrypted payload map { iv, d }
+    function isValidEncryptedBlock(block, maxCipherLen) {
+      return block is map &&
+        hasRequiredFields(block, ['iv', 'd']) &&
+        hasOnlyAllowedFields(block, ['iv', 'd']) &&
+        isValidString(block.iv, 12, 64) &&
+        isValidString(block.d, 1, maxCipherLen);
+    }
+
+    // Validate RSA-OAEP public key JWK exported by WebCrypto
+    function isValidAdminPublicKey(jwk) {
+      return jwk is map &&
+        hasRequiredFields(jwk, ['kty', 'n', 'e']) &&
+        hasOnlyAllowedFields(jwk, ['alg', 'e', 'ext', 'key_ops', 'kty', 'n']) &&
+        jwk.kty == 'RSA' &&
+        isValidString(jwk.n, 1, 1024) &&
+        isValidString(jwk.e, 1, 32) &&
+        (!('alg' in jwk) || isValidString(jwk.alg, 1, 32)) &&
+        (!('ext' in jwk) || jwk.ext is bool) &&
+        (!('key_ops' in jwk) || (jwk.key_ops is list && jwk.key_ops.size() <= 5));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidEvent(data) {
+      return hasRequiredFields(data, [
+          'title', 'date', 'participants', 'adminPublicKey', 'adminBlock', 'createdAt'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'title', 'date', 'participants', 'adminPublicKey', 'adminBlock', 'createdAt'
+        ]) &&
+        isValidString(data.title, 1, 120) &&
+        isValidString(data.date, 1, 64) &&
+        data.participants is list &&
+        data.participants.size() >= 3 &&
+        data.participants.size() <= 100 &&
+        isValidAdminPublicKey(data.adminPublicKey) &&
+        isValidEncryptedBlock(data.adminBlock, 100000) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidUnclaimedParticipant(data) {
+      return data.claimed == false &&
+        data.claimedAt == null &&
+        data.pinHash == null &&
+        data.encryptedReceiver == null &&
+        data.encryptedPinForAdmin == null &&
+        isValidString(data.receiverNamePlain, 1, 80);
+    }
+
+    function isValidClaimedParticipant(data) {
+      return data.claimed == true &&
+        data.claimedAt is timestamp &&
+        data.claimedAt == request.time &&
+        data.pinHash is string &&
+        data.pinHash.size() == 64 &&
+        data.pinHash.matches('^[0-9a-f]{64}$') &&
+        isValidEncryptedBlock(data.encryptedReceiver, 2048) &&
+        isValidString(data.encryptedPinForAdmin, 1, 1024) &&
+        data.receiverNamePlain == null;
+    }
+
+    function isValidParticipant(data) {
+      return hasRequiredFields(data, [
+          'name', 'claimed', 'claimedAt', 'pinHash',
+          'encryptedReceiver', 'encryptedPinForAdmin', 'receiverNamePlain'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'name', 'claimed', 'claimedAt', 'pinHash',
+          'encryptedReceiver', 'encryptedPinForAdmin', 'receiverNamePlain'
+        ]) &&
+        isValidString(data.name, 1, 80) &&
+        data.claimed is bool &&
+        (isValidUnclaimedParticipant(data) || isValidClaimedParticipant(data));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /events/{eventId} {
+      // Anyone with the unguessable eventId link can load event metadata;
+      // listing all events is strictly forbidden.
+      allow get: if isValidString(eventId, 6, 64);
+      allow list: if false;
+      allow create: if isValidString(eventId, 6, 64) &&
+        isValidEvent(request.resource.data);
+      allow update, delete: if false;
+
+      match /participants/{participantId} {
+        // Public get & list within a known eventId (needed for claim status & Admin Konami modal).
+        // Sensitive fields (encryptedReceiver, encryptedPinForAdmin) are client-side encrypted.
+        allow get, list: if isValidString(eventId, 6, 64);
+
+        // Participants can only be created unclaimed and tied to an existing or same-batch event.
+        allow create: if isValidString(eventId, 6, 64) &&
+          isValidString(participantId, 6, 64) &&
+          (exists(/databases/$(database)/documents/events/$(eventId)) ||
+           getAfter(/databases/$(database)/documents/events/$(eventId)) != null) &&
+          isValidParticipant(request.resource.data) &&
+          request.resource.data.claimed == false;
+
+        // Strictly one-time claim: transitions claimed from false -> true,
+        // clears receiverNamePlain, and locks name immutably.
+        allow update: if isValidString(eventId, 6, 64) &&
+          isValidString(participantId, 6, 64) &&
+          resource.data.claimed == false &&
+          isValidParticipant(request.resource.data) &&
+          request.resource.data.claimed == true &&
+          areImmutableFieldsUnchanged(['name']);
+
+        allow delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

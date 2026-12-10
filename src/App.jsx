@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Gift, Lock, ShieldCheck, AlertTriangle, LogOut, ArrowLeft } from 'lucide-react';
-import { parseEventHash } from './utils/crypto.js';
+import { loadFirestoreEvent } from './utils/firestoreEvent.js';
 import { useKonamiCode } from './hooks/useKonamiCode.js';
 import { GlassJar } from './components/GlassJar.jsx';
 import { CreateEvent } from './components/CreateEvent.jsx';
@@ -9,11 +9,17 @@ import { RevealResult } from './components/RevealResult.jsx';
 import { KonamiAuditModal } from './components/KonamiAuditModal.jsx';
 import { AdminAuthModal } from './components/AdminAuthModal.jsx';
 
+function extractEventId(hash) {
+  if (!hash || hash === '#') return '';
+  if (hash.startsWith('#e=')) return hash.slice(3).trim();
+  return '';
+}
+
 export function App() {
   const [hash, setHash] = useState(() => window.location.hash);
   const [eventData, setEventData] = useState(null);
   const [parseError, setParseError] = useState('');
-  const [isLoadingHash, setIsLoadingHash] = useState(() => Boolean(window.location.hash));
+  const [isLoadingHash, setIsLoadingHash] = useState(() => Boolean(extractEventId(window.location.hash)));
 
   // Jar interaction state (always the default view)
   const [pulledContext, setPulledContext] = useState(null);
@@ -23,7 +29,7 @@ export function App() {
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
   const [showAdminPanel, setShowAdminPanel] = useState(false);
 
-  // Konami audit modal state (when an event hash is loaded)
+  // Konami audit modal state
   const [isAuditOpen, setIsAuditOpen] = useState(false);
 
   useEffect(() => {
@@ -40,8 +46,9 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadHash() {
-      if (!hash || hash === '#') {
+    async function loadEvent() {
+      const eventId = extractEventId(hash);
+      if (!eventId) {
         setEventData(null);
         setParseError('');
         setIsLoadingHash(false);
@@ -51,14 +58,14 @@ export function App() {
       setIsLoadingHash(true);
       setParseError('');
       try {
-        const parsed = await parseEventHash(hash);
+        const loaded = await loadFirestoreEvent(eventId);
         if (!cancelled) {
-          setEventData(parsed);
+          setEventData(loaded);
         }
       } catch (err) {
         if (!cancelled) {
           setEventData(null);
-          setParseError(err.message || 'No se pudo leer el enlace del sorteo.');
+          setParseError(err?.message || 'No se pudo cargar el sorteo.');
         }
       } finally {
         if (!cancelled) {
@@ -67,13 +74,12 @@ export function App() {
       }
     }
 
-    loadHash();
+    loadEvent();
     return () => {
       cancelled = true;
     };
   }, [hash]);
 
-  // Konami Code: if an event is loaded, open integrity audit modal; otherwise open admin login
   useKonamiCode(() => {
     if (eventData) {
       setIsAuditOpen(true);
@@ -103,7 +109,34 @@ export function App() {
     setShowAdminPanel(false);
   };
 
+  const handleParticipantClaimed = (participantId) => {
+    setEventData((prev) => {
+      if (!prev) return prev;
+      const currentDoc = prev.participantDocs?.[participantId];
+      if (!currentDoc) return prev;
+      return {
+        ...prev,
+        participantDocs: {
+          ...prev.participantDocs,
+          [participantId]: {
+            ...currentDoc,
+            claimed: true,
+          },
+        },
+      };
+    });
+  };
+
   const isSingleScreenView = !(isAdminAuthenticated && showAdminPanel);
+
+  // Build participant list compatible with GlassJar ({ id, n, ... })
+  const jarParticipants = eventData
+    ? Object.values(eventData.participantDocs || {}).map((doc) => ({
+        id: doc.id,
+        n: doc.name,
+        claimed: doc.claimed,
+      }))
+    : [];
 
   return (
     <div
@@ -130,7 +163,7 @@ export function App() {
                 Intercambio Secreto
               </h1>
               <p className="text-[11px] font-medium text-[#141413]/60">
-                Zero-Knowledge · Cifrado local
+                24 de diciembre · PIN personal
               </p>
             </div>
           </a>
@@ -183,7 +216,7 @@ export function App() {
       <main className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col justify-center px-4 py-2 sm:py-4">
         {isLoadingHash ? (
           <div className="rounded-2xl border border-[#141413]/15 bg-white p-8 text-center text-sm text-[#141413]/70">
-            Descifrando estructura del sorteo...
+            Cargando sorteo...
           </div>
         ) : parseError ? (
           <div className="space-y-4 rounded-2xl border border-[#8B1E24]/25 bg-white p-6 text-center">
@@ -222,8 +255,8 @@ export function App() {
                 transition={{ duration: 0.25 }}
               >
                 <GlassJar
-                  eventTitle={eventData?.t}
-                  participants={eventData?.p || []}
+                  eventTitle={eventData?.title}
+                  participants={jarParticipants}
                   onPullPaper={(ctx) => setPulledContext(ctx)}
                 />
               </motion.div>
@@ -232,7 +265,12 @@ export function App() {
                 key="pulled-paper"
                 eventData={eventData}
                 playerName={pulledContext.playerName}
-                participant={pulledContext.participant}
+                participant={
+                  pulledContext.participant
+                    ? eventData?.participantDocs?.[pulledContext.participant.id]
+                    : null
+                }
+                onParticipantClaimed={handleParticipantClaimed}
                 onReturnToJar={() => setPulledContext(null)}
               />
             )}
@@ -241,7 +279,7 @@ export function App() {
       </main>
 
       <footer className="mx-auto w-full max-w-2xl shrink-0 px-4 py-2 text-center text-[11px] text-[#141413]/55">
-        Cifrado local con Web Crypto API · Ningún dato sale de tu dispositivo.
+        Cada participante elige su propio PIN secreto · Resultados cifrados.
       </footer>
 
       <AdminAuthModal
@@ -254,8 +292,7 @@ export function App() {
         <KonamiAuditModal
           isOpen={isAuditOpen}
           onClose={() => setIsAuditOpen(false)}
-          eventTitle={eventData.t}
-          adminBlock={eventData.a}
+          eventData={eventData}
         />
       )}
     </div>

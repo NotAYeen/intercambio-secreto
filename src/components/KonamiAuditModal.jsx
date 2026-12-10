@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { ShieldCheck, Lock, X, AlertTriangle, CheckCircle2, ArrowRight } from 'lucide-react';
-import { decryptAdminAudit } from '../utils/crypto.js';
+import { decryptFirestoreAdminAudit } from '../utils/firestoreEvent.js';
 import { verifyAssignmentsIntegrity } from '../utils/matcher.js';
 
-export function KonamiAuditModal({ isOpen, onClose, eventTitle, adminBlock }) {
+export function KonamiAuditModal({ isOpen, onClose, eventData }) {
   const dialogRef = useRef(null);
   const [adminSecret, setAdminSecret] = useState('');
   const [error, setError] = useState('');
@@ -47,7 +47,11 @@ export function KonamiAuditModal({ isOpen, onClose, eventTitle, adminBlock }) {
     setError('');
     setIsDecrypting(true);
     try {
-      const decrypted = await decryptAdminAudit(adminBlock, adminSecret);
+      const decrypted = await decryptFirestoreAdminAudit({
+        eventId: eventData.eventId,
+        adminBlock: eventData.adminBlock,
+        adminSecret,
+      });
       setAssignments(decrypted);
     } catch {
       setError('Clave Maestra incorrecta. No se pudo descifrar el bloque de auditoría.');
@@ -76,7 +80,7 @@ export function KonamiAuditModal({ isOpen, onClose, eventTitle, adminBlock }) {
           type="button"
           onClick={() => dialogRef.current?.close()}
           aria-label="Cerrar modal de auditoría"
-          className="rounded-lg p-1.5 text-[#F8F7F4]/80 transition hover:bg-white/10 hover:text-[#F8F7F4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F8F7F4]"
+          className="rounded-lg p-1.5 text-[#F8F7F4]/80 transition hover:bg-white/10 hover:text-[#F8F7F4]"
         >
           <X className="h-5 w-5" aria-hidden="true" />
         </button>
@@ -86,8 +90,9 @@ export function KonamiAuditModal({ isOpen, onClose, eventTitle, adminBlock }) {
         {!assignments ? (
           <form onSubmit={handleUnlock} className="space-y-4">
             <p className="text-sm text-[#141413]/80">
-              Modo administrador para <strong className="font-semibold">{eventTitle}</strong>.
-              Ingresa la Clave Maestra para verificar matemáticamente el sorteo y consultar los PINs.
+              Modo administrador para <strong className="font-semibold">{eventData?.title}</strong>.
+              Ingresa la Clave Maestra para consultar las parejas y los PINs elegidos por cada
+              participante.
             </p>
 
             <div>
@@ -173,7 +178,7 @@ export function KonamiAuditModal({ isOpen, onClose, eventTitle, adminBlock }) {
                     <th className="px-4 py-2.5">Regalador</th>
                     <th className="px-2 py-2.5 text-center" aria-label="hacia"></th>
                     <th className="px-4 py-2.5">Destinatario</th>
-                    <th className="px-4 py-2.5 text-right">PIN</th>
+                    <th className="px-4 py-2.5 text-right">PIN elegido</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#141413]/10">
